@@ -1,0 +1,269 @@
+"""
+大文件扫描模块
+
+核心功能：检测 git 仓库中「当前版本已删除、只存在于历史中」的大文件。
+
+为什么这样实现：
+- 使用 git rev-list --objects --all 获取所有对象引用，这是最全面的扫描方式
+- 使用 git cat-file --batch-check 批量获取对象信息，比逐个查询效率高得多
+- 与 git ls-tree -r HEAD 对比找差集，精确识别「只存在于历史中」的文件
+- 按大小排序后供用户选择，优先处理收益最大的文件
+"""
+
+import fnmatch
+import subprocess
+from pathlib import Path
+
+from typing import Optional
+
+from .models import FileInfo, ScanConfig, ScanResult
+
+
+def _run_git(repo_path: Path, args: list[str]) -> subprocess.CompletedProcess:
+    """执行 git 命令的通用封装"""
+    return subprocess.run(
+        ["git"] + args,
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _get_all_blobs_with_paths(repo_path: Path) -> dict[str, tuple[int, str]]:
+    """
+    获取所有 blob 对象及其大小和路径
+
+    返回: {blob_sha: (size, path)} 的字典
+
+    为什么用 git rev-list --objects --all：
+    这会遍历所有分支和标签的所有可达对象，确保不会遗漏任何历史中的文件。
+    比只扫描 log 更全面，因为 log 只看一个分支。
+
+    实现原理：
+    1. git rev-list --objects --all 输出格式: <sha> <path>(可选)
+    2. 将有路径的条目（blob）筛选出来
+    3. 用 git cat-file --batch-check 批量获取大小
+    """
+    # 步骤1: 获取所有对象的引用
+    result = _run_git(repo_path, ["rev-list", "--objects", "--all"])
+    if result.returncode != 0:
+        raise RuntimeError(f"git rev-list 失败: {result.stderr}")
+
+    # 解析输出，格式: <sha> [<path>]
+    # blob 对象会带有路径信息
+    blob_paths: dict[str, str] = {}  # sha -> path
+    for line in result.stdout.strip().split("\n"):
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            sha, path = parts
+            # git rev-list --objects 输出的带有路径的条目就是 blob
+            blob_paths[sha] = path
+
+    if not blob_paths:
+        return {}
+
+    # 步骤2: 批量获取对象类型和大小
+    # 通过 stdin 传入 SHA 列表，一次获取所有对象信息
+    sha_list = "\n".join(blob_paths.keys())
+    result = _run_git(
+        repo_path,
+        ["cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"],
+    )
+    # 用 stdin 传入 SHA 列表
+    result = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        input=sha_list,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"git cat-file 失败: {result.stderr}")
+
+    # 步骤3: 筛选 blob 对象
+    blobs: dict[str, tuple[int, str]] = {}  # sha -> (size, path)
+    for line in result.stdout.strip().split("\n"):
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == "blob":
+            obj_type, size_str, sha = parts[0], parts[1], parts[2]
+            path = blob_paths.get(sha, "")
+            if path:  # 只保留有路径信息的 blob
+                blobs[sha] = (int(size_str), path)
+
+    return blobs
+
+
+def _get_current_head_blobs(repo_path: Path) -> set[str]:
+    """
+    获取当前 HEAD 中引用的所有 blob SHA
+
+    返回: 当前 HEAD 中存在的 blob SHA 集合
+
+    为什么用 git ls-tree -r HEAD：
+    这会递归列出 HEAD 指向的树中的所有 blob，
+    即「当前版本中存在」的文件。
+    """
+    result = _run_git(repo_path, ["ls-tree", "-r", "HEAD"])
+    if result.returncode != 0:
+        # 可能是空仓库
+        return set()
+
+    # ls-tree 输出格式: <mode> <type> <sha>\t<path>
+    shas = set()
+    for line in result.stdout.strip().split("\n"):
+        if not line:
+            continue
+        # 提取 SHA（第三个字段）
+        parts = line.split()
+        if len(parts) >= 3:
+            shas.add(parts[2])
+
+    return shas
+
+
+def _get_deletion_info(repo_path: Path, file_path: str) -> tuple[Optional[str], Optional[str]]:
+    """
+    获取文件的删除信息（删除时的提交和日期）
+
+    返回: (commit_sha, date) 或 (None, None)
+
+    为什么需要这个信息：
+    在交互式选择时，用户需要知道文件是什么时候被删除的，
+    这有助于判断文件是否还有价值保留在历史中。
+    """
+    # 查找最后一次修改该文件的提交
+    result = _run_git(
+        repo_path,
+        ["log", "--all", "--format=%H %ci", "-1", "--", file_path],
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None, None
+
+    parts = result.stdout.strip().split(None, 1)
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    return parts[0] if parts else None, None
+
+
+def _should_exclude(path: str, patterns: list[str] | None) -> bool:
+    """
+    检查文件路径是否匹配排除模式
+
+    为什么需要排除模式：
+    有些文件虽然在历史中且已被删除，但不应该被清理，
+    例如 LICENSE 文件、.gitignore 等。
+    """
+    if not patterns:
+        return False
+    for pattern in patterns:
+        if fnmatch.fnmatch(path, pattern):
+            return True
+    return False
+
+
+def scan_deleted_large_files(
+    repo_path: Path,
+    config: ScanConfig,
+) -> ScanResult:
+    """
+    扫描只存在于历史中的大文件
+
+    核心算法：
+    1. 获取所有 blob 对象及其大小和路径
+    2. 获取当前 HEAD 中的 blob 集合
+    3. 计算差集 = 所有 blob - 当前 HEAD 的 blob
+    4. 按大小排序，过滤排除模式
+    5. 返回扫描结果
+
+    Args:
+        repo_path: 仓库路径
+        config: 扫描配置
+
+    Returns:
+        ScanResult 包含所有只存在于历史中的大文件信息
+    """
+    # 获取所有 blob
+    all_blobs = _get_all_blobs_with_paths(repo_path)
+    # 获取当前 HEAD 的 blob
+    current_blobs = _get_current_head_blobs(repo_path)
+
+    # 计算差集：只存在于历史中的 blob
+    deleted_shas = set(all_blobs.keys()) - current_blobs
+
+    # 构建 FileInfo 列表
+    # 注意：同一个路径可能对应多个 blob（文件的不同版本）
+    # 我们按路径聚合，只保留最大的版本
+    path_to_info: dict[str, FileInfo] = {}
+    for sha in deleted_shas:
+        if sha not in all_blobs:
+            continue
+        size, path = all_blobs[sha]
+
+        # 过滤排除模式
+        if _should_exclude(path, config.exclude_patterns):
+            continue
+
+        # 过滤大小阈值
+        if config.size_threshold > 0 and size < config.size_threshold:
+            continue
+
+        # 按路径聚合，保留最大版本
+        # 为什么按路径聚合：用户关心的是「文件」而非「blob 版本」
+        # 删除一个文件路径就会清理该文件的所有版本
+        if path in path_to_info:
+            if size > path_to_info[path].size:
+                path_to_info[path] = FileInfo(path=path, size=size, blob_sha=sha)
+        else:
+            path_to_info[path] = FileInfo(path=path, size=size, blob_sha=sha)
+
+    # 按大小降序排序
+    files = sorted(path_to_info.values(), key=lambda f: f.size, reverse=True)
+
+    # 限制显示数量
+    if config.top_n > 0:
+        files = files[: config.top_n]
+
+    # 为每个文件获取删除信息（可选，因为比较耗时）
+    # 只为 top_n 范围内的文件获取，避免过多 git 命令
+    for file_info in files:
+        commit, date = _get_deletion_info(repo_path, file_info.path)
+        file_info.deleted_at_commit = commit
+        file_info.deleted_at_date = date
+
+    return ScanResult(
+        repo_path=repo_path,
+        total_blobs=len(all_blobs),
+        current_blobs=len(current_blobs),
+        deleted_blobs=len(deleted_shas),
+        files=files,
+    )
+
+
+def get_repo_size(repo_path: Path) -> int:
+    """
+    获取仓库占用的磁盘空间（字节）
+
+    通过 du -sh .git 获取 .git 目录的大小。
+    这是衡量瘦身效果的最直观指标。
+    """
+    git_dir = repo_path / ".git"
+    if not git_dir.exists():
+        return 0
+
+    result = subprocess.run(
+        ["du", "-sk", str(git_dir)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return 0
+
+    # du -sk 输出格式: <size_in_kb>\t<path>
+    parts = result.stdout.strip().split()
+    if parts:
+        return int(parts[0]) * 1024  # KB -> Bytes
+    return 0

@@ -1,0 +1,14 @@
+Metadata-Version: 2.4
+Name: git-repo-fitter
+Version: 0.1.0
+Summary: Git 仓库瘦身工具 - 删除历史中的大文件以减少仓库体积
+Author-email: Arnan <arnan@example.com>
+License: MIT
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+Requires-Dist: click>=8.0
+Requires-Dist: pyyaml>=6.0
+Requires-Dist: rich>=13.0
+Provides-Extra: dev
+Requires-Dist: pytest>=7.0; extra == "dev"
+Requires-Dist: pytest-cov>=4.0; extra == "dev"

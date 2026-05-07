@@ -1,0 +1,44 @@
+# Git 仓库瘦身工具配置示例
+# 复制此文件为 config.yaml 并修改配置
+
+repo:
+  # 仓库路径（必填）
+  path: /path/to/your/repo
+
+  # 是否检查远程状态
+  check_remote: true
+
+  # 远程未同步时的行为：warn（警告继续）| abort（中止）
+  remote_unsync_action: warn
+
+scan:
+  # 大文件阈值（字节），0 表示不限制，使用智能推荐
+  # 常用值：10485760 (10MB), 52428800 (50MB), 104857600 (100MB)
+  size_threshold: 0
+
+  # 智能推荐时显示的候选文件数量
+  top_n: 20
+
+  # 排除的文件模式（glob）
+  # 这些文件不会被扫描和删除
+  exclude_patterns:
+    # - "*.md"        # 不考虑 markdown 文件
+    # - ".github/*"   # 不考虑 GitHub 配置
+    # - "LICENSE*"    # 不考虑 LICENSE 文件
+
+cleanup:
+  # 是否自动执行 git gc
+  auto_gc: true
+
+  # gc 的参数，用于深度清理
+  gc_options: "--prune=now --aggressive"
+
+output:
+  # 日志级别：debug | info | warning | error
+  log_level: info
+
+  # 日志文件路径（相对于仓库目录）
+  log_file: .git-repo-fitter.log
+
+  # 是否显示详细的瘦身报告
+  verbose_report: true

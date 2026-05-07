@@ -1,0 +1,2 @@
+[console_scripts]
+git-repo-fitter = git_repo_fitter.cli:main

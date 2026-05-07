@@ -1,0 +1,15 @@
+pyproject.toml
+src/git_repo_fitter/__init__.py
+src/git_repo_fitter/checker.py
+src/git_repo_fitter/cleaner.py
+src/git_repo_fitter/cli.py
+src/git_repo_fitter/models.py
+src/git_repo_fitter/reporter.py
+src/git_repo_fitter/scanner.py
+src/git_repo_fitter/utils.py
+src/git_repo_fitter.egg-info/PKG-INFO
+src/git_repo_fitter.egg-info/SOURCES.txt
+src/git_repo_fitter.egg-info/dependency_links.txt
+src/git_repo_fitter.egg-info/entry_points.txt
+src/git_repo_fitter.egg-info/requires.txt
+src/git_repo_fitter.egg-info/top_level.txt
