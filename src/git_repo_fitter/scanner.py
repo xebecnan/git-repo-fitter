@@ -34,7 +34,27 @@ def _run_git(repo_path: Path, args: list[str]) -> subprocess.CompletedProcess:
     )
 
 
-def _get_all_blobs_with_paths(repo_path: Path) -> dict[str, tuple[int, str]]:
+def _stream_git_command(repo_path: Path, args: list[str]):
+    """
+    流式执行 git 命令，逐行输出
+
+    为什么用流式处理：
+    对于大型仓库，git rev-list 可能需要很长时间。
+    使用 Popen 可以边读取边处理，避免长时间等待无响应。
+    """
+    process = subprocess.Popen(
+        ["git"] + args,
+        cwd=repo_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    for line in process.stdout:
+        yield line.rstrip("\n")
+    process.wait()
+
+
+def _get_all_blobs_with_paths(repo_path: Path, progress_callback=None) -> dict[str, tuple[int, str]]:
     """
     获取所有 blob 对象及其大小和路径
 
@@ -49,22 +69,25 @@ def _get_all_blobs_with_paths(repo_path: Path) -> dict[str, tuple[int, str]]:
     2. 将有路径的条目（blob）筛选出来
     3. 用 git cat-file --batch-check 批量获取大小
     """
-    # 步骤1: 获取所有对象的引用
-    result = _run_git(repo_path, ["rev-list", "--objects", "--all"])
-    if result.returncode != 0:
-        raise RuntimeError(f"git rev-list 失败: {result.stderr}")
-
-    # 解析输出，格式: <sha> [<path>]
-    # blob 对象会带有路径信息
+    # 步骤1: 流式获取所有对象的引用
+    # 使用流式处理避免长时间等待
     blob_paths: dict[str, str] = {}  # sha -> path
-    for line in result.stdout.strip().split("\n"):
+    count = 0
+
+    for line in _stream_git_command(repo_path, ["rev-list", "--objects", "--all"]):
         if not line:
             continue
         parts = line.split(None, 1)
         if len(parts) == 2:
             sha, path = parts
-            # git rev-list --objects 输出的带有路径的条目就是 blob
             blob_paths[sha] = path
+            count += 1
+            # 每 10000 个对象回调一次进度
+            if progress_callback and count % 10000 == 0:
+                progress_callback(count)
+
+    if progress_callback:
+        progress_callback(count)
 
     if not blob_paths:
         return {}
@@ -72,11 +95,6 @@ def _get_all_blobs_with_paths(repo_path: Path) -> dict[str, tuple[int, str]]:
     # 步骤2: 批量获取对象类型和大小
     # 通过 stdin 传入 SHA 列表，一次获取所有对象信息
     sha_list = "\n".join(blob_paths.keys())
-    result = _run_git(
-        repo_path,
-        ["cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"],
-    )
-    # 用 stdin 传入 SHA 列表
     result = subprocess.run(
         ["git", "cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"],
         cwd=repo_path,
@@ -199,18 +217,23 @@ def scan_deleted_large_files(
         console=console,
     ) as progress:
         # 阶段1: 获取所有 blob (占总进度的 40%)
-        task = progress.add_task("[cyan]扫描仓库对象...", total=100)
-        all_blobs = _get_all_blobs_with_paths(repo_path)
-        progress.update(task, completed=40, description=f"[green]✓[/green] 找到 {len(all_blobs)} 个 blob 对象")
+        # 使用不确定性进度条，因为我们不知道有多少对象
+        scan_task = progress.add_task("[cyan]扫描仓库对象...", total=None)
+
+        def update_scan_progress(count: int):
+            progress.update(scan_task, description=f"[cyan]扫描仓库对象... 已找到 {count:,} 个")
+
+        all_blobs = _get_all_blobs_with_paths(repo_path, progress_callback=update_scan_progress)
+        progress.update(scan_task, total=100, completed=40, description=f"[green]✓[/green] 找到 {len(all_blobs):,} 个 blob 对象")
 
         # 阶段2: 获取当前 HEAD 的 blob (占 10%)
-        progress.update(task, description="[cyan]分析当前版本...")
+        progress.update(scan_task, description="[cyan]分析当前版本...")
         current_blobs = _get_current_head_blobs(repo_path)
         deleted_shas = set(all_blobs.keys()) - current_blobs
-        progress.update(task, completed=50, description=f"[green]✓[/green] 发现 {len(deleted_shas)} 个历史 blob")
+        progress.update(scan_task, completed=50, description=f"[green]✓[/green] 发现 {len(deleted_shas):,} 个历史 blob")
 
         # 阶段3: 构建文件列表 (占 10%)
-        progress.update(task, description="[cyan]构建候选文件列表...")
+        progress.update(scan_task, description="[cyan]构建候选文件列表...")
         path_to_info: dict[str, FileInfo] = {}
         for sha in deleted_shas:
             if sha not in all_blobs:
@@ -232,7 +255,7 @@ def scan_deleted_large_files(
         files = sorted(path_to_info.values(), key=lambda f: f.size, reverse=True)
         if config.top_n > 0:
             files = files[: config.top_n]
-        progress.update(task, completed=60, description=f"[green]✓[/green] 筛选出 {len(files)} 个候选大文件")
+        progress.update(scan_task, completed=60, description=f"[green]✓[/green] 筛选出 {len(files)} 个候选大文件")
 
         # 阶段4: 获取删除信息 (占 40%) - 这是最耗时的部分
         if files:
@@ -247,7 +270,7 @@ def scan_deleted_large_files(
                 progress.update(info_task, completed=i + 1)
             progress.update(info_task, description="[green]✓[/green] 删除信息获取完成")
 
-        progress.update(task, completed=100, description="[green]✓[/green] 扫描完成")
+        progress.update(scan_task, completed=100, description="[green]✓[/green] 扫描完成")
 
     return ScanResult(
         repo_path=repo_path,
