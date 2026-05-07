@@ -24,7 +24,7 @@ from rich.prompt import Prompt
 
 from .checker import check_remote_status
 from .cleaner import delete_files_from_history, estimate_space_savings
-from .models import Config
+from .models import Config, RemoteSyncStatus
 from .reporter import (
     print_cleanup_result,
     print_preview,
@@ -256,7 +256,7 @@ def main(
         print_remote_status(remote_status)
 
         # 如果远程未同步，根据配置处理
-        if remote_status.has_remote and remote_status.sync_status != "synced":
+        if remote_status.has_remote and remote_status.sync_status != RemoteSyncStatus.SYNCED:
             if not skip_confirm:
                 if config.repo.remote_unsync_action.value == "abort":
                     console.print("[red]中止操作。请先同步远程仓库或使用 --yes 跳过此检查[/red]")
