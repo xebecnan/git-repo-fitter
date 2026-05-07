@@ -117,6 +117,7 @@ class ScanConfig:
     size_threshold: int = 0  # 大文件阈值，0 表示不限制
     top_n: int = 20  # 显示前 N 个文件
     exclude_patterns: list[str] = field(default_factory=list)
+    before_date: Optional[str] = None  # 只扫描此日期之前的提交，格式: YYYY-MM-DD
 
 
 @dataclass
@@ -179,6 +180,7 @@ class Config:
                 size_threshold=scan_data.get("size_threshold", 0),
                 top_n=scan_data.get("top_n", 20),
                 exclude_patterns=scan_data.get("exclude_patterns", []),
+                before_date=scan_data.get("before_date"),
             ),
             cleanup=CleanupConfig(
                 auto_gc=cleanup_data.get("auto_gc", True),

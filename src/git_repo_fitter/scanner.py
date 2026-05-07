@@ -54,7 +54,7 @@ def _stream_git_command(repo_path: Path, args: list[str]):
     process.wait()
 
 
-def _get_all_blobs_with_paths(repo_path: Path, progress_callback=None) -> dict[str, tuple[int, str]]:
+def _get_all_blobs_with_paths(repo_path: Path, progress_callback=None, before_date: str = None) -> dict[str, tuple[int, str]]:
     """
     获取所有 blob 对象及其大小和路径
 
@@ -68,13 +68,25 @@ def _get_all_blobs_with_paths(repo_path: Path, progress_callback=None) -> dict[s
     1. git rev-list --objects --all 输出格式: <sha> <path>(可选)
     2. 将有路径的条目（blob）筛选出来
     3. 用 git cat-file --batch-check 批量获取大小
+
+    Args:
+        repo_path: 仓库路径
+        progress_callback: 进度回调函数
+        before_date: 只扫描此日期之前的提交，格式: YYYY-MM-DD
     """
+    # 构建 git rev-list 命令
+    rev_list_args = ["rev-list", "--objects"]
+    if before_date:
+        # --before 参数限制只输出指定日期之前的提交
+        rev_list_args.extend(["--before", before_date])
+    rev_list_args.append("--all")
+
     # 步骤1: 流式获取所有对象的引用
     # 使用流式处理避免长时间等待
     blob_paths: dict[str, str] = {}  # sha -> path
     count = 0
 
-    for line in _stream_git_command(repo_path, ["rev-list", "--objects", "--all"]):
+    for line in _stream_git_command(repo_path, rev_list_args):
         if not line:
             continue
         parts = line.split(None, 1)
@@ -221,10 +233,16 @@ def scan_deleted_large_files(
         scan_task = progress.add_task("[cyan]扫描仓库对象...", total=None)
 
         def update_scan_progress(count: int):
-            progress.update(scan_task, description=f"[cyan]扫描仓库对象... 已找到 {count:,} 个")
+            date_hint = f"（{config.before_date} 之前）" if config.before_date else ""
+            progress.update(scan_task, description=f"[cyan]扫描仓库对象{date_hint}... 已找到 {count:,} 个")
 
-        all_blobs = _get_all_blobs_with_paths(repo_path, progress_callback=update_scan_progress)
-        progress.update(scan_task, total=100, completed=40, description=f"[green]✓[/green] 找到 {len(all_blobs):,} 个 blob 对象")
+        all_blobs = _get_all_blobs_with_paths(
+            repo_path,
+            progress_callback=update_scan_progress,
+            before_date=config.before_date,
+        )
+        date_hint = f"（{config.before_date} 之前）" if config.before_date else ""
+        progress.update(scan_task, total=100, completed=40, description=f"[green]✓[/green] 找到 {len(all_blobs):,} 个 blob 对象{date_hint}")
 
         # 阶段2: 获取当前 HEAD 的 blob (占 10%)
         progress.update(scan_task, description="[cyan]分析当前版本...")
