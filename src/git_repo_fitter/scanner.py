@@ -16,7 +16,12 @@ from pathlib import Path
 
 from typing import Optional
 
+from rich.console import Console
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
+
 from .models import FileInfo, ScanConfig, ScanResult
+
+console = Console()
 
 
 def _run_git(repo_path: Path, args: list[str]) -> subprocess.CompletedProcess:
@@ -186,53 +191,68 @@ def scan_deleted_large_files(
     Returns:
         ScanResult 包含所有只存在于历史中的大文件信息
     """
-    # 获取所有 blob
-    all_blobs = _get_all_blobs_with_paths(repo_path)
-    # 获取当前 HEAD 的 blob
-    current_blobs = _get_current_head_blobs(repo_path)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+    ) as progress:
+        # 获取所有 blob
+        task = progress.add_task("正在扫描仓库对象...", total=None)
+        all_blobs = _get_all_blobs_with_paths(repo_path)
+        progress.update(task, description=f"已找到 {len(all_blobs)} 个 blob 对象")
 
-    # 计算差集：只存在于历史中的 blob
-    deleted_shas = set(all_blobs.keys()) - current_blobs
+        # 获取当前 HEAD 的 blob
+        progress.update(task, description="正在分析当前版本...")
+        current_blobs = _get_current_head_blobs(repo_path)
 
-    # 构建 FileInfo 列表
-    # 注意：同一个路径可能对应多个 blob（文件的不同版本）
-    # 我们按路径聚合，只保留最大的版本
-    path_to_info: dict[str, FileInfo] = {}
-    for sha in deleted_shas:
-        if sha not in all_blobs:
-            continue
-        size, path = all_blobs[sha]
+        # 计算差集：只存在于历史中的 blob
+        deleted_shas = set(all_blobs.keys()) - current_blobs
+        progress.update(task, description=f"发现 {len(deleted_shas)} 个只存在于历史中的 blob")
 
-        # 过滤排除模式
-        if _should_exclude(path, config.exclude_patterns):
-            continue
+        # 构建 FileInfo 列表
+        # 注意：同一个路径可能对应多个 blob（文件的不同版本）
+        # 我们按路径聚合，只保留最大的版本
+        path_to_info: dict[str, FileInfo] = {}
+        for sha in deleted_shas:
+            if sha not in all_blobs:
+                continue
+            size, path = all_blobs[sha]
 
-        # 过滤大小阈值
-        if config.size_threshold > 0 and size < config.size_threshold:
-            continue
+            # 过滤排除模式
+            if _should_exclude(path, config.exclude_patterns):
+                continue
 
-        # 按路径聚合，保留最大版本
-        # 为什么按路径聚合：用户关心的是「文件」而非「blob 版本」
-        # 删除一个文件路径就会清理该文件的所有版本
-        if path in path_to_info:
-            if size > path_to_info[path].size:
+            # 过滤大小阈值
+            if config.size_threshold > 0 and size < config.size_threshold:
+                continue
+
+            # 按路径聚合，保留最大版本
+            # 为什么按路径聚合：用户关心的是「文件」而非「blob 版本」
+            # 删除一个文件路径就会清理该文件的所有版本
+            if path in path_to_info:
+                if size > path_to_info[path].size:
+                    path_to_info[path] = FileInfo(path=path, size=size, blob_sha=sha)
+            else:
                 path_to_info[path] = FileInfo(path=path, size=size, blob_sha=sha)
-        else:
-            path_to_info[path] = FileInfo(path=path, size=size, blob_sha=sha)
 
-    # 按大小降序排序
-    files = sorted(path_to_info.values(), key=lambda f: f.size, reverse=True)
+        # 按大小降序排序
+        files = sorted(path_to_info.values(), key=lambda f: f.size, reverse=True)
 
-    # 限制显示数量
-    if config.top_n > 0:
-        files = files[: config.top_n]
+        # 限制显示数量
+        if config.top_n > 0:
+            files = files[: config.top_n]
 
-    # 为每个文件获取删除信息（可选，因为比较耗时）
-    # 只为 top_n 范围内的文件获取，避免过多 git 命令
-    for file_info in files:
-        commit, date = _get_deletion_info(repo_path, file_info.path)
-        file_info.deleted_at_commit = commit
-        file_info.deleted_at_date = date
+        # 为每个文件获取删除信息（可选，因为比较耗时）
+        # 只为 top_n 范围内的文件获取，避免过多 git 命令
+        if files:
+            progress.update(task, description=f"正在获取 {len(files)} 个文件的删除信息...")
+            for i, file_info in enumerate(files):
+                commit, date = _get_deletion_info(repo_path, file_info.path)
+                file_info.deleted_at_commit = commit
+                file_info.deleted_at_date = date
+                progress.update(task, description=f"获取删除信息 {i+1}/{len(files)}...")
+
+        progress.update(task, description="扫描完成")
 
     return ScanResult(
         repo_path=repo_path,
