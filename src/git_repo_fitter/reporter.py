@@ -83,9 +83,9 @@ def print_scan_result(result: ScanResult) -> None:
     stats_table.add_column("key", style="cyan")
     stats_table.add_column("value", style="white")
 
-    stats_table.add_row("总 blob 数量", str(result.total_blobs))
-    stats_table.add_row("当前 HEAD blob 数量", str(result.current_blobs))
-    stats_table.add_row("只存在于历史中的 blob", str(result.deleted_blobs))
+    stats_table.add_row("总 blob 数量", f"{result.total_blobs:,}")
+    stats_table.add_row("当前 HEAD blob 数量", f"{result.current_blobs:,}")
+    stats_table.add_row("只存在于历史中的 blob", f"{result.deleted_blobs:,}")
     stats_table.add_row("候选大文件数量", str(len(result.files)))
     stats_table.add_row("候选文件总大小", format_size(result.total_size))
 

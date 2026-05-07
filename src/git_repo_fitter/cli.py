@@ -23,7 +23,7 @@ from rich.console import Console
 from rich.prompt import Prompt
 
 from .checker import check_remote_status
-from .cleaner import delete_files_from_history, estimate_space_savings
+from .cleaner import clean_specific_blobs, estimate_space_savings
 from .models import Config, RemoteSyncStatus
 from .reporter import (
     print_cleanup_result,
@@ -291,8 +291,13 @@ def main(
         console.print("\n没有选择任何文件，退出")
         raise SystemExit(0)
 
+    # 获取选中文件对应的 blob SHA
+    # 建立 path -> FileInfo 的映射
+    path_to_info = {f.path: f for f in scan_result.files}
+    selected_blob_shas = [path_to_info[p].blob_sha for p in selected_files if p in path_to_info]
+
     # 4. 预览或执行
-    estimated_savings = estimate_space_savings(config.repo.path, selected_files)
+    estimated_savings = estimate_space_savings(config.repo.path, selected_blob_shas)
 
     if dry_run:
         print_preview(selected_files, estimated_savings)
@@ -311,10 +316,10 @@ def main(
             raise SystemExit(0)
 
     # 5. 执行瘦身
-    logger.info(f"开始删除文件: {selected_files}")
-    cleanup_result = delete_files_from_history(
+    logger.info(f"开始删除 blob: {selected_blob_shas}")
+    cleanup_result = clean_specific_blobs(
         config.repo.path,
-        selected_files,
+        selected_blob_shas,
         config.cleanup,
         dry_run=False,
     )
